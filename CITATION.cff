@@ -1,0 +1,13 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite it as below."
+type: software
+title: "alpha-graveyard"
+abstract: "Automated trading-strategy discovery, and why most discoveries are fake: 15,000 candidates, 0 survive out of sample."
+authors:
+  - family-names: Gappa
+    given-names: Emilio
+repository-code: "https://github.com/CH4RL3I/alpha-graveyard"
+url: "https://gappa.me"
+license: MIT
+version: "v0.1.0"
+date-released: "2026-09-29"
