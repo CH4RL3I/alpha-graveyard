@@ -172,6 +172,14 @@ the numbers above use prices through 2026-09-28; a later fetch extends the held-
 - **Search depth.** Fitness is raw Sharpe with only a 20-change minimum. A different fitness
   (for example one penalising complexity) could do better; this run does not test that.
 
+## Disclaimer
+
+Research code, written to answer one question and report the result. Nothing here is investment advice. This project is not affiliated with or endorsed by any company, platform or data provider named in it.
+
 ## License
 
 MIT, Emilio Gappa, 2026.
+
+---
+
+Built and maintained by [Emilio Gappa](https://gappa.me) · [LinkedIn](https://www.linkedin.com/in/emiliogappa/)
