@@ -8,8 +8,8 @@ Cost: 5 bps of traded value per fill (stratgen COST_BPS). Start capital 100,000.
 marked at the last open, matching stratgen's open-to-open returns.
 
 Usage: python bench/run_bench.py [--data path/to/SPY.csv] [--engines ref,vectorbt,nautilus]
-Exit status 1 when an engine fails or the engines disagree on the number of fills, or vectorbt
-misses the reference return by more than VBT_TOL_PCT points.
+Exit status 1 when an engine fails, its repeated results differ, the engines disagree on fill counts,
+or vectorbt or NautilusTrader misses its accounting reference.
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import time
+from decimal import ROUND_HALF_UP, Decimal
 
 import numpy as np
 import pandas as pd
@@ -31,15 +32,17 @@ BAR_VOLUME = 10**9  # synthetic liquidity per bar: a market order must fill in f
 
 def load(path: str):
     df = pd.read_csv(path, parse_dates=["date"]).set_index("date")
-    df = df[["open", "high", "low", "close", "volume"]].astype(float).dropna()
+    df = df[["open", "high", "low", "close", "volume"]].astype(float)
+    # One price convention for every engine: opens in whole cents (Nautilus uses 2 decimals).
+    df["open"] = df["open"].round(2)
+    prices = df[["open", "close"]].to_numpy()
+    if not (np.isfinite(prices) & (prices > 0.0)).all():
+        raise ValueError("opens and closes must be finite and positive after rounding opens to cents")
+    df = df.dropna()
     if len(df) <= LOOKBACK + 1:
         raise ValueError(f"need more than {LOOKBACK + 1} usable bars, got {len(df)}")
     if df.index.has_duplicates or not df.index.is_monotonic_increasing:
         raise ValueError("dates must be unique and in ascending order (the signal looks back by row)")
-    # one price convention for every engine: opens in whole cents (Nautilus prices have 2 decimals)
-    df["open"] = df["open"].round(2)
-    if not (df["open"] > 0.0).all() or not (df["close"] > 0.0).all():
-        raise ValueError("opens and closes must be positive after rounding to cents")
     close = df["close"].to_numpy()
     mom = np.full(len(df), np.nan)
     mom[LOOKBACK:] = close[LOOKBACK:] / close[:-LOOKBACK] - 1.0
@@ -79,6 +82,26 @@ def run_ref(df, target):
     return {"fills": int(turn.sum()), "final": eq}
 
 
+def run_whole_share_ref(df, target):
+    """Track cash and whole shares without using the Nautilus engine."""
+    cash, shares, fills = Decimal(str(CASH)), 0, 0
+    rate, cent = Decimal(str(COST)), Decimal("0.01")
+    for opening_price, want in zip(df["open"], target, strict=True):
+        price = Decimal(str(opening_price))
+        if want and shares == 0:
+            shares = int(cash / (price * (1 + rate)))
+            if shares:
+                notional = shares * price
+                cash -= notional + (notional * rate).quantize(cent, rounding=ROUND_HALF_UP)
+                fills += 1
+        elif not want and shares:
+            notional = shares * price
+            cash += notional - (notional * rate).quantize(cent, rounding=ROUND_HALF_UP)
+            shares = 0
+            fills += 1
+    return {"fills": fills, "final": float(cash + shares * Decimal(str(df["open"].iloc[-1])))}
+
+
 # ---------------------------------------------------------------- vectorbt
 def run_vectorbt(df, target):
     import vectorbt as vbt
@@ -96,8 +119,6 @@ def run_vectorbt(df, target):
 
 # ---------------------------------------------------------------- nautilus
 def run_nautilus(df, target):
-    from decimal import Decimal
-
     from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
     from nautilus_trader.backtest.models import FillModel, MakerTakerFeeModel
     from nautilus_trader.config import LoggingConfig
@@ -208,7 +229,11 @@ def main():
         try:
             preload(name)
             first, t1 = timed(ENGINES[name], df, target)
-            _, t2 = timed(ENGINES[name], df, target)
+            second, t2 = timed(ENGINES[name], df, target)
+            if not np.isfinite(first["final"]) or not np.isfinite(second["final"]):
+                raise ValueError("non-finite final value in benchmark runs")
+            if first["fills"] != second["fills"] or first["final"] != second["final"]:
+                raise ValueError("repeat run differs in fill count or final value")
             rows.append({"engine": name, "fills": first["fills"],
                          "return_pct": (first["final"] / CASH - 1) * 100,
                          "run1_s": t1, "run2_s": t2, "final": first["final"]})
@@ -220,11 +245,11 @@ def main():
     if a.json:
         with open(a.json, "w") as fh:
             json.dump(rows, fh, indent=1)
-    return check(rows)
+    return check(rows, df, target)
 
 
-def check(rows) -> int:
-    """0 when every requested engine ran, fills agree, and vectorbt matches the reference."""
+def check(rows, df, target) -> int:
+    """Return 0 when all requested engines agree with the applicable references."""
     bad = [r["engine"] for r in rows if "error" in r]
     ok = [r for r in rows if "error" not in r]
     problems = [f"engine failed: {e}" for e in bad]
@@ -236,6 +261,13 @@ def check(rows) -> int:
         gap = abs(by["vectorbt"]["return_pct"] - by["ref"]["return_pct"])
         if gap > VBT_TOL_PCT:
             problems.append(f"vectorbt differs from the reference by {gap:.4f} points")
+    if "nautilus" in by:
+        expected = run_whole_share_ref(df, target)
+        actual = by["nautilus"]
+        if actual["fills"] != expected["fills"]:
+            problems.append(f"Nautilus fill count {actual['fills']} differs from whole-share reference {expected['fills']}")
+        if abs(actual["final"] - expected["final"]) > 0.005:
+            problems.append(f"Nautilus final value {actual['final']:.2f} differs from whole-share reference {expected['final']:.2f}")
     for p in problems:
         print("CHECK FAILED:", p, file=sys.stderr)
     return 1 if problems else 0

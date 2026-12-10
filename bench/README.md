@@ -48,7 +48,8 @@ uv pip install -p .venv -r requirements.txt
 .venv/bin/python run_bench.py --data ../data/raw/SPY.csv           # ref, vectorbt, nautilus
 ```
 
-The script exits with status 1 when an engine fails, the engines disagree on the number of fills, or vectorbt differs
-from the reference by more than 0.01 points. `data/raw/` is git-ignored; fetch prices first (`uv run stratgen fetch`,
+The script exits with status 1 when an engine fails, a repeat changes the result, the engines disagree on fill counts,
+vectorbt differs from the reference by more than 0.01 points, or NautilusTrader misses the whole-share reference.
+`data/raw/` is git-ignored; fetch prices first (`uv run stratgen fetch`,
 see the top-level README) or pass `--data path/to/SPY.csv` (columns date, open, high, low, close, volume, dates
 unique and ascending).
