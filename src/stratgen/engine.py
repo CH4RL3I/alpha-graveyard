@@ -161,7 +161,8 @@ def perf(x: np.ndarray) -> dict[str, float]:
     """Annualised Sharpe, geometric return, volatility and max drawdown of a daily return array."""
     eq = np.cumprod(1.0 + x)
     years = len(x) / TRADING_DAYS
-    dd = eq / np.maximum.accumulate(eq) - 1.0
+    peak = np.maximum(1.0, np.maximum.accumulate(eq))
+    dd = eq / peak - 1.0
     return {
         "sharpe": ann_sharpe(x),
         "cagr": float(eq[-1] ** (1 / years) - 1),
