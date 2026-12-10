@@ -3,6 +3,7 @@ import pandas as pd
 
 from stratgen.engine import Evaluator, ann_sharpe
 from stratgen.grammar import (
+    Candidate,
     Leaf,
     Node,
     candidate_from_json,
@@ -54,6 +55,26 @@ def test_rsi_extremes_and_zscore():
     z = Evaluator(_frame(c), 0.0)
     assert z.signal("X", Leaf("z", (20, 2.0, True)))[-1]
     assert not z.signal("X", Leaf("z", (20, 2.0, True)))[:-1].any()  # zero std: undefined, False
+
+
+def test_rsi_weights_mixed_gains_and_losses_after_warmup():
+    ev = Evaluator(_frame([10, 12, 11, 13, 10]), 0.0)
+
+    np.testing.assert_array_equal(ev.signal("X", Leaf("rsi", (2, 60, True))), [0, 0, 1, 1, 0])
+    np.testing.assert_array_equal(ev.signal("X", Leaf("rsi", (2, 35, False))), [0, 0, 0, 0, 1])
+
+
+def test_momentum_threshold_is_strict_and_change_counts_use_lagged_positions():
+    prices = _frame([100, 125, 125, 62.5, 125, 100, 150, 150, 150])
+    ev = Evaluator(prices, 0.0)
+    rule = Leaf("mom", (1, 0.25))
+    candidate = Candidate("X", rule)
+
+    np.testing.assert_array_equal(ev.signal("X", rule), [0, 0, 0, 0, 1, 0, 1, 0, 0])
+    assert ev.n_changes(candidate, upto=6) == 0
+    assert ev.n_changes(candidate, upto=7) == 1
+    assert ev.n_changes(candidate, upto=8) == 2
+    assert ev.n_changes(candidate) == 3
 
 
 def test_vol_ratio():
