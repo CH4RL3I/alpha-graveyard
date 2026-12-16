@@ -1,4 +1,4 @@
-"""Backtest bench: one strategy (12m time-series momentum on SPY) through three engines.
+"""Backtest bench: 12m time-series momentum on SPY through three engines and a reference.
 
 Same data (data/raw/SPY.csv daily OHLC), same signal, same timing, same cost.
 
@@ -7,18 +7,22 @@ the OPEN of day t+1 (the stratgen convention, see src/stratgen/engine.py). All c
 Cost: 5 bps of traded value per fill (stratgen COST_BPS). Start capital 100,000. End value is
 marked at the last open, matching stratgen's open-to-open returns.
 
-Usage: python bench/run_bench.py [--data path/to/SPY.csv] [--engines ref,vectorbt,nautilus]
+Usage: uv run --no-project --python 3.12 --with-requirements bench/requirements.txt
+       python bench/run_bench.py [--data path/to/SPY.csv] [--engines ref,vectorbt,nautilus,hftbacktest]
 Exit status 1 when an engine fails, its repeated results differ, the engines disagree on fill counts,
-or vectorbt or NautilusTrader misses its accounting reference.
+or an engine misses its accounting reference.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 from decimal import ROUND_HALF_UP, Decimal
+from importlib import import_module
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -28,6 +32,7 @@ COST = 5.0 / 1e4
 CASH = 100_000.0
 VBT_TOL_PCT = 0.01  # allowed gap between vectorbt and the reference, in percentage points
 BAR_VOLUME = 10**9  # synthetic liquidity per bar: a market order must fill in full at the open
+HFT_HALF_SPREAD = 0.005  # one synthetic tick on either side of the open
 
 
 def load(path: str):
@@ -82,21 +87,29 @@ def run_ref(df, target):
     return {"fills": int(turn.sum()), "final": eq}
 
 
-def run_whole_share_ref(df, target):
-    """Track cash and whole shares without using the Nautilus engine."""
+def run_whole_share_ref(df, target, *, round_fees=True, half_spread=0.0):
+    """Track cash and whole shares independently of either event-driven engine."""
     cash, shares, fills = Decimal(str(CASH)), 0, 0
     rate, cent = Decimal(str(COST)), Decimal("0.01")
+    spread = Decimal(str(half_spread))
+
+    def fee(notional):
+        value = notional * rate
+        return value.quantize(cent, rounding=ROUND_HALF_UP) if round_fees else value
+
     for opening_price, want in zip(df["open"], target, strict=True):
         price = Decimal(str(opening_price))
         if want and shares == 0:
+            price += spread
             shares = int(cash / (price * (1 + rate)))
             if shares:
                 notional = shares * price
-                cash -= notional + (notional * rate).quantize(cent, rounding=ROUND_HALF_UP)
+                cash -= notional + fee(notional)
                 fills += 1
         elif not want and shares:
+            price -= spread
             notional = shares * price
-            cash += notional - (notional * rate).quantize(cent, rounding=ROUND_HALF_UP)
+            cash += notional - fee(notional)
             shares = 0
             fills += 1
     return {"fills": fills, "final": float(cash + shares * Decimal(str(df["open"].iloc[-1])))}
@@ -118,6 +131,11 @@ def run_vectorbt(df, target):
 
 
 # ---------------------------------------------------------------- nautilus
+def session_open_ns(index):
+    opens = (index + pd.Timedelta(hours=9, minutes=30)).tz_localize("America/New_York")
+    return opens.as_unit("ns").asi8
+
+
 def run_nautilus(df, target):
     from nautilus_trader.backtest.engine import BacktestEngine, BacktestEngineConfig
     from nautilus_trader.backtest.models import FillModel, MakerTakerFeeModel
@@ -139,8 +157,7 @@ def run_nautilus(df, target):
     )
     bt = BarType.from_str("SPY.XNAS-1-DAY-LAST-EXTERNAL")
     # session open 09:30 America/New_York (handles daylight saving), as UTC nanoseconds
-    open_utc = (df.index + pd.Timedelta(hours=9, minutes=30)).tz_localize("America/New_York")
-    ts_open = np.asarray(open_utc.tz_convert("UTC").tz_localize(None).astype("datetime64[ns]").astype("int64"))
+    ts_open = session_open_ns(df.index)
     # Nautilus fills a market order at the price of the bar it is submitted on (the bar's close).
     # Daily OHLC bars would therefore fill at the signal day's close. So the feed is one bar per day
     # with O=H=L=C=open, stamped at the session open; the strategy acts on bar i with the target for
@@ -206,30 +223,56 @@ def run_nautilus(df, target):
 
 
 ENGINES = {"ref": run_ref, "vectorbt": run_vectorbt, "nautilus": run_nautilus}
+DEFAULT_ENGINES = ",".join([*ENGINES, "hftbacktest"])
+
+
+def run_hft_repeated(df, target):
+    # HftBacktest and vectorbt require incompatible NumPy versions.
+    adapter = Path(__file__).with_name("hft_adapter.py")
+    request = {
+        "timestamps": session_open_ns(df.index).tolist(),
+        "opens": df["open"].tolist(),
+        "target": target.tolist(),
+        "cash": CASH,
+        "cost": COST,
+        "liquidity": BAR_VOLUME,
+        "half_spread": HFT_HALF_SPREAD,
+    }
+    result = subprocess.run(
+        ["uv", "run", "--no-project", "--python", "3.12", str(adapter)],
+        input=json.dumps(request), text=True, capture_output=True, timeout=300, check=False,
+    )
+    if result.returncode:
+        detail = result.stderr.strip().splitlines()[-1:] or ["no error output"]
+        raise RuntimeError(f"HftBacktest worker exited {result.returncode}: {detail[0]}")
+    return json.loads(result.stdout)
 
 
 def preload(name: str) -> None:
     """Import an engine before it is timed, so the runtime columns exclude import cost."""
     if name == "vectorbt":
-        import vectorbt  # noqa: F401
+        import_module("vectorbt")
     elif name == "nautilus":
-        import nautilus_trader.backtest.engine  # noqa: F401
+        import_module("nautilus_trader.backtest.engine")
 
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default=os.environ.get("BENCH_DATA", os.path.join(here, "..", "data", "raw", "SPY.csv")))
-    ap.add_argument("--engines", default="ref,vectorbt,nautilus")
+    ap.add_argument("--engines", default=DEFAULT_ENGINES)
     ap.add_argument("--json", default=None)
     a = ap.parse_args()
     df, target = load(a.data)
     rows = []
     for name in a.engines.split(","):
         try:
-            preload(name)
-            first, t1 = timed(ENGINES[name], df, target)
-            second, t2 = timed(ENGINES[name], df, target)
+            if name == "hftbacktest":
+                (first, t1), (second, t2) = run_hft_repeated(df, target)
+            else:
+                preload(name)
+                first, t1 = timed(ENGINES[name], df, target)
+                second, t2 = timed(ENGINES[name], df, target)
             if not np.isfinite(first["final"]) or not np.isfinite(second["final"]):
                 raise ValueError("non-finite final value in benchmark runs")
             if first["fills"] != second["fills"] or first["final"] != second["final"]:
@@ -261,13 +304,18 @@ def check(rows, df, target) -> int:
         gap = abs(by["vectorbt"]["return_pct"] - by["ref"]["return_pct"])
         if gap > VBT_TOL_PCT:
             problems.append(f"vectorbt differs from the reference by {gap:.4f} points")
-    if "nautilus" in by:
-        expected = run_whole_share_ref(df, target)
-        actual = by["nautilus"]
+    for engine, label, round_fees, half_spread in (
+        ("nautilus", "Nautilus", True, 0.0),
+        ("hftbacktest", "HftBacktest", False, HFT_HALF_SPREAD),
+    ):
+        if engine not in by:
+            continue
+        expected = run_whole_share_ref(df, target, round_fees=round_fees, half_spread=half_spread)
+        actual = by[engine]
         if actual["fills"] != expected["fills"]:
-            problems.append(f"Nautilus fill count {actual['fills']} differs from whole-share reference {expected['fills']}")
+            problems.append(f"{label} fill count {actual['fills']} differs from whole-share reference {expected['fills']}")
         if abs(actual["final"] - expected["final"]) > 0.005:
-            problems.append(f"Nautilus final value {actual['final']:.2f} differs from whole-share reference {expected['final']:.2f}")
+            problems.append(f"{label} final value {actual['final']:.2f} differs from whole-share reference {expected['final']:.2f}")
     for p in problems:
         print("CHECK FAILED:", p, file=sys.stderr)
     return 1 if problems else 0

@@ -148,6 +148,8 @@ uv run pytest -q && uv run ruff check .
 The search takes a few seconds, the report about 20 seconds. Results depend on the data vintage:
 the numbers above use prices through 2026-09-28; a later fetch extends the held-out period.
 
+The [backtest bench](bench/README.md) runs SPY momentum through vectorbt, NautilusTrader and HftBacktest.
+
 ## Limitations
 
 - **Survivorship in the ETF selection.** The twelve ETFs are today's large, surviving funds,

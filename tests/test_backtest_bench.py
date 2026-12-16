@@ -18,6 +18,18 @@ def test_nautilus_final_is_checked_against_whole_share_accounting(capsys):
     assert "differs from whole-share reference 98757.50" in capsys.readouterr().err
 
 
+def test_hftbacktest_checks_actual_fills_and_unrounded_fees(capsys):
+    bars = pd.DataFrame({"open": [101.03, 105.01, 80.03, 76.11]})
+    target = np.array([True, False, True, True])
+    expected = {"engine": "hftbacktest", "fills": 3, "final": 98_685.78054}
+    assert bench.check([expected], bars, target) == 0
+    assert bench.check([{**expected, "final": 98_685.79}], bars, target) == 1
+    assert "HftBacktest final value" in capsys.readouterr().err
+    assert bench.check([{**expected, "fills": 2}], bars, target) == 1
+    error = capsys.readouterr().err
+    assert "HftBacktest fill count 2 differs from whole-share reference 3" in error
+
+
 @pytest.mark.parametrize(("column", "price"), [("open", float("inf")), ("close", float("inf")),
                                                 ("close", float("nan")), ("open", 0.001)])
 def test_load_rejects_nonfinite_or_nonpositive_prices(tmp_path, column, price):
