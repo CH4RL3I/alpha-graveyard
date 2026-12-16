@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["hftbacktest==2.4.4", "numpy"]
+# dependencies = ["hftbacktest==2.4.4", "numpy==2.2.6"]
 # ///
 """Replay synthetic session-open quotes in HftBacktest's own Python environment."""
 

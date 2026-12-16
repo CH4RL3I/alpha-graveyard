@@ -1,4 +1,6 @@
+import json
 import sys
+from subprocess import CompletedProcess
 
 import numpy as np
 import pandas as pd
@@ -47,6 +49,78 @@ def test_load_rejects_nonfinite_or_nonpositive_prices(tmp_path, column, price):
     bars.to_csv(path, index=False)
     with pytest.raises(ValueError, match="opens and closes must be finite and positive"):
         bench.load(path)
+
+
+def test_target_uses_only_previous_closes(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, "LOOKBACK", 2)
+    bars = pd.DataFrame({
+        "date": pd.bdate_range("2023-01-02", periods=6),
+        "open": 100.0,
+        "high": 110.0,
+        "low": 90.0,
+        "close": [100.0, 100.0, 101.0, 101.0, 100.0, 100.0],
+        "volume": 1000,
+    })
+    path = tmp_path / "spy.csv"
+    bars.to_csv(path, index=False)
+    _, target = bench.load(path)
+    assert not target[bench.LOOKBACK]
+    assert np.flatnonzero(target)[0] == bench.LOOKBACK + 1
+
+    day = 3
+    bars.loc[day, "close"] = 99.0
+    bars.to_csv(path, index=False)
+    _, changed = bench.load(path)
+    assert np.flatnonzero(target != changed).tolist() == [day + 1]
+
+
+def test_load_keeps_sessions_with_missing_unused_fields(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, "LOOKBACK", 2)
+    bars = pd.DataFrame({
+        "date": pd.bdate_range("2023-01-02", periods=4),
+        "open": 100.0,
+        "high": [110.0, float("nan"), 110.0, 110.0],
+        "low": 90.0,
+        "close": [100.0, 100.0, 101.0, 101.0],
+        "volume": 1000,
+    })
+    path = tmp_path / "spy.csv"
+    bars.to_csv(path, index=False)
+
+    loaded, target = bench.load(path)
+    assert len(loaded) == len(bars)
+    assert target.tolist() == [False, False, False, True]
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "stderr", "messages"),
+    [
+        (1, "", "resolver failed\nno matching wheel", ("resolver failed", "no matching wheel")),
+        (0, "invalid JSON", "", ("worker returned invalid JSON",)),
+        (0, '[[{"fills": 0, "final": 100000}, 0.1]]', "", ("expected two benchmark runs",)),
+    ],
+)
+def test_main_reports_hft_worker_failure(
+    monkeypatch, capsys, returncode, stdout, stderr, messages,
+):
+    bars = pd.DataFrame({"open": [100.0]}, index=pd.bdate_range("2023-01-02", periods=1))
+
+    def run_worker(args, **kwargs):
+        assert args[0] == "uv"
+        assert args[-1].endswith("hft_adapter.py")
+        assert json.loads(kwargs["input"])["target"] == [False]
+        return CompletedProcess(args, returncode, stdout, stderr)
+
+    monkeypatch.setattr(bench, "load", lambda _: (bars, np.array([False])))
+    monkeypatch.setattr(bench.subprocess, "run", run_worker)
+    monkeypatch.setattr(sys, "argv", ["run_bench.py", "--engines", "hftbacktest"])
+
+    assert bench.main() == 1
+    output = capsys.readouterr()
+    for message in messages:
+        assert message in output.out
+    assert '"run2_s"' not in output.out
+    assert "engine failed: hftbacktest" in output.err
 
 
 @pytest.mark.parametrize(

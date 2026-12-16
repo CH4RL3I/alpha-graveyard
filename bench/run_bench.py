@@ -2,15 +2,15 @@
 
 Same data (data/raw/SPY.csv daily OHLC), same signal, same timing, same cost.
 
-Strategy: at the close of day t, long if close[t] / close[t-252] - 1 > 0, else flat. The order fills at
-the OPEN of day t+1 (the stratgen convention, see src/stratgen/engine.py). All capital in or out.
+Strategy: at the close of day t, long if close[t] / close[t-252] - 1 > 0, else flat.
+The order fills at the OPEN of day t+1 (see src/stratgen/engine.py). All capital in or out.
 Cost: 5 bps of traded value per fill (stratgen COST_BPS). Start capital 100,000. End value is
 marked at the last open, matching stratgen's open-to-open returns.
 
 Usage: uv run --no-project --python 3.12 --with-requirements bench/requirements.txt
-       python bench/run_bench.py [--data path/to/SPY.csv] [--engines ref,vectorbt,nautilus,hftbacktest]
-Exit status 1 when an engine fails, its repeated results differ, the engines disagree on fill counts,
-or an engine misses its accounting reference.
+       python bench/run_bench.py [--data path/to/SPY.csv] [--engines ENGINE_LIST]
+Exit status 1 when an engine fails, a repeat differs, fill counts disagree, or an engine misses
+its accounting reference.
 """
 from __future__ import annotations
 
@@ -36,18 +36,21 @@ HFT_HALF_SPREAD = 0.005  # one synthetic tick on either side of the open
 
 
 def load(path: str):
-    df = pd.read_csv(path, parse_dates=["date"]).set_index("date")
-    df = df[["open", "high", "low", "close", "volume"]].astype(float)
+    df = pd.read_csv(path, usecols=["date", "open", "close"], parse_dates=["date"])
+    df = df.set_index("date").astype(float)
     # One price convention for every engine: opens in whole cents (Nautilus uses 2 decimals).
     df["open"] = df["open"].round(2)
-    prices = df[["open", "close"]].to_numpy()
+    prices = df.to_numpy()
     if not (np.isfinite(prices) & (prices > 0.0)).all():
-        raise ValueError("opens and closes must be finite and positive after rounding opens to cents")
-    df = df.dropna()
+        raise ValueError(
+            "opens and closes must be finite and positive after rounding opens to cents"
+        )
     if len(df) <= LOOKBACK + 1:
         raise ValueError(f"need more than {LOOKBACK + 1} usable bars, got {len(df)}")
     if df.index.has_duplicates or not df.index.is_monotonic_increasing:
-        raise ValueError("dates must be unique and in ascending order (the signal looks back by row)")
+        raise ValueError(
+            "dates must be unique and in ascending order (the signal looks back by row)"
+        )
     close = df["close"].to_numpy()
     mom = np.full(len(df), np.nan)
     mom[LOOKBACK:] = close[LOOKBACK:] / close[:-LOOKBACK] - 1.0
@@ -74,8 +77,8 @@ def run_ref(df, target):
     held[1:] = pos[:-1]
     turn = np.abs(np.diff(pos, prepend=0.0))
     # fee is charged on traded value at each fill (open of the day the position changes)
-    # all-in entry buys notional N with N * (1 + COST) = equity, so the fee is COST / (1 + COST) of equity;
-    # an exit sells the whole position and pays COST of the proceeds (same as vectorbt's sizing).
+    # An all-in entry buys notional N with N * (1 + COST) = equity.
+    # An exit sells the whole position and pays COST of the proceeds, as in vectorbt.
     eq = CASH
     for i in range(len(o)):
         if i > 0:
@@ -153,7 +156,8 @@ def run_nautilus(df, target):
     inst = Equity(
         instrument_id=iid, raw_symbol=Symbol("SPY"), currency=USD, price_precision=2,
         price_increment=Price.from_str("0.01"), lot_size=Quantity.from_int(1),
-        isin=None, ts_event=0, ts_init=0, maker_fee=Decimal(str(COST)), taker_fee=Decimal(str(COST)),
+        isin=None, ts_event=0, ts_init=0,
+        maker_fee=Decimal(str(COST)), taker_fee=Decimal(str(COST)),
     )
     bt = BarType.from_str("SPY.XNAS-1-DAY-LAST-EXTERNAL")
     # session open 09:30 America/New_York (handles daylight saving), as UTC nanoseconds
@@ -166,7 +170,6 @@ def run_nautilus(df, target):
     for r, t0 in zip(df.itertuples(), ts_open, strict=True):
         p = Price(r.open, 2)
         bars.append(Bar(bt, p, p, p, p, Quantity.from_int(BAR_VOLUME), int(t0), int(t0)))
-    # Signals computed from closes only; the strategy decides on bar i-1 close what to hold at open i.
     tgt = target
 
     class Mom(Strategy):
@@ -185,13 +188,16 @@ def run_nautilus(df, target):
             if want and not long:
                 acct = self.portfolio.account(venue)
                 eq = float(acct.balance_total(USD).as_double())
-                qty = int(eq / (float(bar.close) * (1.0 + COST)))  # largest whole lot that pays the fee too
+                # Buy the largest whole lot that leaves enough cash to pay the fee.
+                qty = int(eq / (float(bar.close) * (1.0 + COST)))
                 if qty > 0:
-                    self.submit_order(self.order_factory.market(iid, OrderSide.BUY, Quantity.from_int(qty)))
+                    order = self.order_factory.market(iid, OrderSide.BUY, Quantity.from_int(qty))
+                    self.submit_order(order)
             elif long and not want:
                 self.close_all_positions(iid)
 
-    eng = BacktestEngine(BacktestEngineConfig(logging=LoggingConfig(log_level="ERROR", bypass_logging=True)))
+    logging = LoggingConfig(log_level="ERROR", bypass_logging=True)
+    eng = BacktestEngine(BacktestEngineConfig(logging=logging))
     eng.add_venue(
         venue=venue, oms_type=OmsType.NETTING, account_type=AccountType.CASH,
         base_currency=USD, starting_balances=[Money(CASH, USD)], fill_model=FillModel(),
@@ -243,9 +249,15 @@ def run_hft_repeated(df, target):
         input=json.dumps(request), text=True, capture_output=True, timeout=300, check=False,
     )
     if result.returncode:
-        detail = result.stderr.strip().splitlines()[-1:] or ["no error output"]
-        raise RuntimeError(f"HftBacktest worker exited {result.returncode}: {detail[0]}")
-    return json.loads(result.stdout)
+        detail = result.stderr.strip()[-1200:] or "no error output"
+        raise RuntimeError(f"HftBacktest worker exited {result.returncode}: {detail}")
+    try:
+        runs = json.loads(result.stdout)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"HftBacktest worker returned invalid JSON: {error}") from error
+    if not isinstance(runs, list) or len(runs) != 2:
+        raise ValueError("HftBacktest worker output: expected two benchmark runs")
+    return runs
 
 
 def preload(name: str) -> None:
@@ -259,7 +271,8 @@ def preload(name: str) -> None:
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", default=os.environ.get("BENCH_DATA", os.path.join(here, "..", "data", "raw", "SPY.csv")))
+    default_data = os.path.join(here, "..", "data", "raw", "SPY.csv")
+    ap.add_argument("--data", default=os.environ.get("BENCH_DATA", default_data))
     ap.add_argument("--engines", default=DEFAULT_ENGINES)
     ap.add_argument("--json", default=None)
     a = ap.parse_args()
@@ -281,8 +294,11 @@ def main():
                          "return_pct": (first["final"] / CASH - 1) * 100,
                          "run1_s": t1, "run2_s": t2, "final": first["final"]})
         except Exception as e:  # record, go on
-            rows.append({"engine": name, "error": f"{type(e).__name__}: {e}"[:300]})
-    print(f"data: {a.data}  bars={len(df)}  {df.index[0].date()}..{df.index[-1].date()}  long-days={int(target.sum())}")
+            rows.append({"engine": name, "error": f"{type(e).__name__}: {e}"[:1600]})
+    print(
+        f"data: {a.data}  bars={len(df)}  {df.index[0].date()}..{df.index[-1].date()}  "
+        f"long-days={int(target.sum())}"
+    )
     for r in rows:
         print(json.dumps(r))
     if a.json:
@@ -296,9 +312,12 @@ def check(rows, df, target) -> int:
     bad = [r["engine"] for r in rows if "error" in r]
     ok = [r for r in rows if "error" not in r]
     problems = [f"engine failed: {e}" for e in bad]
-    problems += [f"{r['engine']}: non-finite final value" for r in ok if not np.isfinite(r["final"])]
+    problems += [
+        f"{r['engine']}: non-finite final value" for r in ok if not np.isfinite(r["final"])
+    ]
     if len({r["fills"] for r in ok}) > 1:
-        problems.append("fill counts differ: " + ", ".join(f"{r['engine']}={r['fills']}" for r in ok))
+        counts = ", ".join(f"{r['engine']}={r['fills']}" for r in ok)
+        problems.append(f"fill counts differ: {counts}")
     by = {r["engine"]: r for r in ok}
     if "ref" in by and "vectorbt" in by:
         gap = abs(by["vectorbt"]["return_pct"] - by["ref"]["return_pct"])
@@ -313,9 +332,15 @@ def check(rows, df, target) -> int:
         expected = run_whole_share_ref(df, target, round_fees=round_fees, half_spread=half_spread)
         actual = by[engine]
         if actual["fills"] != expected["fills"]:
-            problems.append(f"{label} fill count {actual['fills']} differs from whole-share reference {expected['fills']}")
+            problems.append(
+                f"{label} fill count {actual['fills']} differs from whole-share reference "
+                f"{expected['fills']}"
+            )
         if abs(actual["final"] - expected["final"]) > 0.005:
-            problems.append(f"{label} final value {actual['final']:.2f} differs from whole-share reference {expected['final']:.2f}")
+            problems.append(
+                f"{label} final value {actual['final']:.2f} differs from whole-share reference "
+                f"{expected['final']:.2f}"
+            )
     for p in problems:
         print("CHECK FAILED:", p, file=sys.stderr)
     return 1 if problems else 0
